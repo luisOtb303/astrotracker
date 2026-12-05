@@ -113,7 +113,11 @@ private:
 
         cv::Point2f prevCenter = seed_.center;
         float prevRadius = seed_.radius;
+        // hasPrev: tenemos una posici?n de referencia (semilla o detecci?n).
+        // hasConfirmedPrev: la referencia viene de una detecci?n real, no solo
+        // de la semilla (importa cuando la semilla est? lejos del frame actual).
         bool hasPrev = (seed_.radius > 0.f);
+        bool hasConfirmedPrev = false;
 
         for (int64_t i = 0; i < n && !stop_.load(); ++i) {
             emit photoProcessed(i);
@@ -121,7 +125,8 @@ private:
             const bool ok = frames.waitFor(static_cast<size_t>(i), frame);
             if (!ok && stop_.load())
                 break;
-            trackOnePhotoByPhoto(i, frame, ok, reader, res, prevCenter, prevRadius, hasPrev);
+            trackOnePhotoByPhoto(i, frame, ok, reader, res, prevCenter, prevRadius,
+                                 hasPrev, hasConfirmedPrev);
             emit progress(static_cast<int>(i + 1), static_cast<int>(n));
         }
         if (stop_.load())
@@ -130,13 +135,14 @@ private:
 
     void trackOnePhotoByPhoto(int64_t i, const cv::Mat& frame, bool frameOk,
                               PhotoSequenceReader& reader, QVector<double>& res,
-                              cv::Point2f& prevCenter, float& prevRadius, bool& hasPrev)
+                              cv::Point2f& prevCenter, float& prevRadius, bool& hasPrev,
+                              bool& hasConfirmedPrev)
     {
         const bool locked = locked_.size() > static_cast<size_t>(i) && locked_[i];
 
         if (!frameOk || frame.empty()) {
             if (!locked) {
-                AppLog::warn(QStringLiteral("no se pudo leer la foto %1 · %2")
+                AppLog::warn(QStringLiteral("no se pudo leer la foto %1 - %2")
                                  .arg(i + 1)
                                  .arg(QString::fromStdString(reader.fileName(i))));
                 const int k = static_cast<int>(i) * 7;
@@ -151,36 +157,98 @@ private:
         cv::GaussianBlur(gray, gray, cv::Size(0, 0), 1.2);
 
         const cv::Rect full(0, 0, gray.cols, gray.rows);
-        const float guess = hasPrev ? prevRadius
-                                    : std::max(20.f, 0.10f * static_cast<float>(gray.cols));
+        const bool fixedRadius = (seed_.radius > 0.f);
+        const float radius = fixedRadius ? seed_.radius
+                                         : (hasPrev ? prevRadius
+                                                    : std::max(20.f, 0.10f * static_cast<float>(gray.cols)));
         const cv::Point2f prior = hasPrev
             ? prevCenter
-            : cv::Point2f(gray.cols * 0.5f, gray.rows * 0.5f);
+            : (fixedRadius ? seed_.center
+                           : cv::Point2f(gray.cols * 0.5f, gray.rows * 0.5f));
 
-        const DiscArcEstimate e = DiscArcFit::fitDisc(gray, full, prior, guess, 3.f);
+        // Cuando el radio es conocido (semilla de eclipse/Sol-Luna), se ajusta
+        // un c?rculo de radio FIJO: el centro del disco solar sigue siendo el
+        // mismo aunque la Luna lo tape. No se deja derivar el radio (eso hac?a
+        // que el ajuste se "pegara" al blob de la luna/cresciente). Sin radio
+        // conocido se usa el barrido de radio como semilla.
+        DiscArcEstimate e;
+        if (fixedRadius) {
+            e = DiscArcFit::fitFixedRadius(gray, full, prior, radius, 3.f);
+        } else {
+            e = DiscArcFit::fitDisc(gray, full, prior, radius, 3.f);
+        }
+
+        // Gate de saturaci?n: un blob sobreexpuesto (p?xeles a 255) deforma el
+        // contorno; el ajuste de c?rculo sobre ese contorno no es fiable (el
+        // borde real del limbo se perdi?). En ese caso se cae a predicci?n.
+        bool saturated = false;
+        if (fixedRadius && e.ok) {
+            const int rWin = std::max(8, cvRound(radius * 1.6f));
+            cv::Rect win(cvRound(prior.x) - rWin, cvRound(prior.y) - rWin,
+                         2 * rWin, 2 * rWin);
+            win &= full;
+            if (win.width > 8 && win.height > 8) {
+                cv::Mat roi = gray(win);
+                const int sat = cv::countNonZero(roi >= 250);
+                const float discArea = static_cast<float>(CV_PI) * radius * radius;
+                // Mucha saturaci?n respecto al ?rea del disco => contorno quemado.
+                saturated = discArea > 0.f && sat > 0.35f * discArea;
+            }
+        }
+
+        // Si la referencia es solo la semilla (no una detecci?n confirmada),
+        // no limitar por salto: la foto puede estar lejos de la semilla.
+        const float maxJump = fixedRadius ? std::max(80.f, radius * 1.5f)
+                                          : std::max(120.f, radius * 2.0f);
+        const bool jumpOk = (!hasConfirmedPrev && fixedRadius)
+                                ? true
+                                : (e.ok && (cv::norm(e.center - prior) <= maxJump));
+        const bool centerOk = e.ok && jumpOk;
+        const bool goodFit = e.ok && centerOk && !saturated &&
+                             e.support >= 12 && e.spanDeg >= 35.f;
 
         DiscTrack t;
-        if (e.ok && e.support >= 12 && e.spanDeg >= 50.f) {
+        if (goodFit) {
             t.center = e.center;
-            t.radius = hasPrev ? prevRadius : e.radius;
+            t.radius = fixedRadius ? seed_.radius : e.radius;
             t.status = TrackStatus::VALID;
             t.predicted = false;
             t.confidence = std::min(1.0f, static_cast<float>(e.support) / 50.0f);
-            t.method = DiscMethod::ArcBlob;
+            t.method = fixedRadius ? DiscMethod::KnownRadius : DiscMethod::ArcBlob;
 
-            if (hasPrev && std::abs(e.radius - prevRadius) > 5.0f)
-                t.status = TrackStatus::UNCERTAIN;
-
-            prevCenter = e.center;
-            prevRadius = e.radius;
-            hasPrev = true;
-        } else if (hasPrev) {
-            t.center = prevCenter;
-            t.radius = prevRadius;
+            // Radio conocido: nunca actualizar el radio desde la detecci?n.
+            // Sin radio conocido, solo aceptar el radio nuevo si es plausible.
+            if (!fixedRadius) {
+                if (hasPrev && std::abs(e.radius - prevRadius) > 5.0f)
+                    t.status = TrackStatus::UNCERTAIN;
+                // Solo consolidar el prior cuando la detecci?n es fiable.
+                prevCenter = e.center;
+                prevRadius = e.radius;
+                hasPrev = true;
+                hasConfirmedPrev = true;
+            } else {
+                // Detecci?n fiable con radio fijo: actualizar solo el centro.
+                prevCenter = e.center;
+                hasPrev = true;
+                hasConfirmedPrev = true;
+            }
+        } else if (hasPrev || fixedRadius) {
+            // Detecci?n mala (arco insuficiente, salto, o saturaci?n): mantener
+            // la predicci?n/?ltimo centro conocido. NO envenenar el prior.
+            const cv::Point2f keepCenter = hasPrev ? prevCenter : seed_.center;
+            const float keepRadius = fixedRadius ? seed_.radius : prevRadius;
+            t.center = keepCenter;
+            t.radius = keepRadius;
             t.status = TrackStatus::UNCERTAIN;
             t.predicted = true;
             t.confidence = 0.0f;
             t.method = DiscMethod::Prediction;
+            // prevCenter/prevRadius NO se actualizan con una detecci?n mala.
+            if (!hasPrev && fixedRadius) {
+                prevCenter = seed_.center;
+                prevRadius = seed_.radius;
+                hasPrev = true;
+            }
         } else {
             t.center = cv::Point2f(0, 0);
             t.radius = 0;
@@ -193,10 +261,10 @@ private:
         const QString state = t.predicted
             ? QStringLiteral("supuesta")
             : (t.status == TrackStatus::VALID
-                ? QStringLiteral("válida")
+                ? QStringLiteral("v?lida")
                 : QStringLiteral("dudosa"));
         AppLog::info(
-            QStringLiteral("foto %1/%2 · %3 → %4 (%5,%6,r%7) · %8 %9%")
+            QStringLiteral("foto %1/%2 - %3 -> %4 (%5,%6,r%7) - %8 %9%%10")
                 .arg(i + 1)
                 .arg(reader.count())
                 .arg(QString::fromStdString(reader.fileName(i)))
@@ -205,7 +273,8 @@ private:
                 .arg(t.center.y, 0, 'f', 0)
                 .arg(t.radius, 0, 'f', 0)
                 .arg(QString::fromUtf8(methodName(t.method)))
-                .arg(std::lround(t.confidence * 100.0f)));
+                .arg(std::lround(t.confidence * 100.0f))
+                .arg(saturated ? QStringLiteral(" [saturada]") : QString()));
 
         if (locked)
             return;
