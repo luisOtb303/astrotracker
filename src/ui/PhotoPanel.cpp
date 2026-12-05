@@ -35,6 +35,7 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMessageBox>
+#include <QMenu>
 #include <QPixmap>
 #include <QPushButton>
 #include <QRadioButton>
@@ -259,6 +260,8 @@ PhotoPanel::PhotoPanel(QWidget* parent)
     connect(filmstrip_, &QListWidget::itemActivated, this, &PhotoPanel::onItemActivated);
     connect(filmstrip_, &QListWidget::itemClicked, this, &PhotoPanel::onItemActivated);
     connect(filmstrip_, &QListWidget::itemChanged, this, &PhotoPanel::onFilmstripChanged);
+    filmstrip_->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(filmstrip_, &QWidget::customContextMenuRequested, this, &PhotoPanel::showFilmstripMenu);
     connect(slider_, &QSlider::valueChanged, this, &PhotoPanel::onSliderChanged);
     connect(view_, &VideoView::roiSelected, this, &PhotoPanel::onRoiSelected);
     connect(view_, &VideoView::circleSelected, this, &PhotoPanel::onCircleSelected);
@@ -1156,6 +1159,138 @@ void PhotoPanel::applyViewModes()
     view_->setRoiEnabled(!drawCircleMode_ && !trackingBusy_ && !loadingView_);
 }
 
+void PhotoPanel::showFilmstripMenu(const QPoint& pos)
+{
+    if (trackingBusy_ || loadingView_)
+        return;
+    QListWidgetItem* item = filmstrip_->itemAt(pos);
+    if (!item)
+        return;
+    const int64_t index = static_cast<int64_t>(filmstrip_->row(item));
+    if (index < 0 || index >= reader_.count())
+        return;
+    // Seleccionar el fotograma sobre el que se abre el men?.
+    if (index != current_) {
+        current_ = index;
+        showCurrent();
+        updateNavUi();
+    }
+
+    const bool hasCircle = (analyzed_ && index < static_cast<int64_t>(tracks_.size())
+                            && tracks_[static_cast<size_t>(index)].radius > 0.f)
+                           || hasSeedCircle_;
+    const bool manual = index < static_cast<int64_t>(manualFixed_.size())
+                        && manualFixed_[static_cast<size_t>(index)];
+
+    QMenu menu(this);
+    QAction* copyAct = menu.addAction(tr("Copiar c\u00edrculo"));
+    copyAct->setEnabled(hasCircle);
+    QAction* copyPrevAct = menu.addAction(tr("Copiar c\u00edrculo del fotograma anterior"));
+    copyPrevAct->setEnabled(index > 0);
+    QAction* pasteAct = menu.addAction(tr("Pegar c\u00edrculo"));
+    pasteAct->setEnabled(hasCopiedCircle_);
+    menu.addSeparator();
+    QAction* resetManualAct = menu.addAction(tr("Restablecer ajuste manual"));
+    resetManualAct->setEnabled(manual);
+
+    QAction* chosen = menu.exec(filmstrip_->mapToGlobal(pos));
+    if (!chosen)
+        return;
+    if (chosen == copyAct) {
+        copyCircleFromFrame(index);
+    } else if (chosen == copyPrevAct) {
+        copyCircleFromFrame(index - 1);
+        pasteCircleToFrame(index);
+    } else if (chosen == pasteAct) {
+        pasteCircleToFrame(index);
+    } else if (chosen == resetManualAct) {
+        if (manual) {
+            manualFixed_[static_cast<size_t>(index)] = false;
+            updateFilmstripBadges();
+            emit statusMessage(tr("Ajuste manual quitado en la foto %1. Vuelve a calcular para recalcularla.").arg(index + 1));
+            emit modified();
+        }
+    }
+}
+
+void PhotoPanel::copyCircleFromFrame(int64_t index)
+{
+    if (index < 0)
+        return;
+    // Prioridad: resultado de tracking de ese frame; si no, semilla.
+    if (analyzed_ && index < static_cast<int64_t>(tracks_.size())) {
+        const DiscTrack& t = tracks_[static_cast<size_t>(index)];
+        if (t.radius > 0.f) {
+            copiedCircle_ = CircleF{t.center, t.radius};
+            hasCopiedCircle_ = true;
+            emit statusMessage(tr("C\u00edrculo copiado de la foto %1 (r=%2)").arg(index + 1).arg(copiedCircle_.radius, 0, 'f', 1));
+            return;
+        }
+    }
+    if (hasSeedCircle_) {
+        copiedCircle_ = seedCircle_;
+        hasCopiedCircle_ = true;
+        emit statusMessage(tr("C\u00edrculo copiado (semilla, r=%1)").arg(copiedCircle_.radius, 0, 'f', 1));
+        return;
+    }
+    emit statusMessage(tr("No hay c\u00edrculo que copiar en la foto %1").arg(index + 1));
+}
+
+void PhotoPanel::pasteCircleToFrame(int64_t index)
+{
+    if (!hasCopiedCircle_ || index < 0 || index >= reader_.count())
+        return;
+
+    const cv::Point2f center = copiedCircle_.center;
+    const float radius = copiedCircle_.radius;
+    if (radius <= 0.f)
+        return;
+
+    // Asegurar vector de tracks si ya hay an\u00e1lisis.
+    if (analyzed_ && index < static_cast<int64_t>(tracks_.size())) {
+        DiscTrack& t = tracks_[static_cast<size_t>(index)];
+        t.center = center;
+        t.radius = radius;
+        t.status = TrackStatus::VALID;
+        t.predicted = false;
+        if (manualFixed_.size() <= static_cast<size_t>(index))
+            manualFixed_.resize(static_cast<size_t>(index) + 1, false);
+        manualFixed_[static_cast<size_t>(index)] = true;
+        updateFilmstripBadges();
+        // Mantener la semilla como referencia de radio (no cambiarla).
+        if (index == current_) {
+            view_->setCircle(QPointF(center.x, center.y), radius, false);
+        }
+        showCurrent();
+        updateNavUi();
+        emit statusMessage(tr("C\u00edrculo pegado en la foto %1 (mismo radio, fijada). Puedes moverlo para ajustar la posici\u00f3n.").arg(index + 1));
+        AppLog::info(tr("C\u00edrculo pegado en la foto %1 (%2,%3 r%4)")
+                         .arg(index + 1)
+                         .arg(center.x, 0, 'f', 0)
+                         .arg(center.y, 0, 'f', 0)
+                         .arg(radius, 0, 'f', 0));
+        emit modified();
+        return;
+    }
+
+    // Sin an\u00e1lisis: aplicar como semilla/c\u00edrculo actual.
+    if (index == current_) {
+        applyCircle(center, radius);
+    } else {
+        copiedCircle_ = CircleF{center, radius};
+        hasCopiedCircle_ = true;
+        emit statusMessage(tr("C\u00edrculo copiado; selecciona la foto %1 y p\u00e9galo.").arg(index + 1));
+    }
+}
+
+void PhotoPanel::copyCircleFromPrevious()
+{
+    if (current_ <= 0)
+        return;
+    copyCircleFromFrame(current_ - 1);
+    pasteCircleToFrame(current_);
+}
+
 void PhotoPanel::onFitDisc()
 {
     if (trackingBusy_ || !reader_.isOpen())
@@ -1166,17 +1301,40 @@ void PhotoPanel::onFitDisc()
     cv::Mat g;
     cv::cvtColor(fr, g, cv::COLOR_BGR2GRAY);
     const cv::Rect full(0, 0, fr.cols, fr.rows);
-    const float guess = hasSeedCircle_
-                            ? seedCircle_.radius
-                            : std::max(20.f, 0.10f * static_cast<float>(fr.cols));
-    const DiscArcEstimate e = DiscArcFit::fitDisc(
-        g, full, cv::Point2f(fr.cols * 0.5f, fr.rows * 0.5f), guess, 3.f);
+
+    // Radio de referencia: el del track actual, o el de la semilla. El radio
+    // del disco no cambia entre fotogramas; si ya se conoce, se mantiene fijo
+    // y solo se recoloca el centro.
+    float refRadius = 0.f;
+    cv::Point2f refCenter(fr.cols * 0.5f, fr.rows * 0.5f);
+    if (analyzed_ && current_ < static_cast<int64_t>(tracks_.size())) {
+        const DiscTrack& t = tracks_[static_cast<size_t>(current_)];
+        if (t.radius > 0.f) {
+            refRadius = t.radius;
+            refCenter = t.center;
+        }
+    }
+    if (refRadius <= 0.f && hasSeedCircle_) {
+        refRadius = seedCircle_.radius;
+        refCenter = seedCircle_.center;
+    }
+
+    DiscArcEstimate e;
+    if (refRadius > 0.f) {
+        e = DiscArcFit::fitFixedRadius(g, full, refCenter, refRadius, 3.f);
+        if (e.ok)
+            e.radius = refRadius; // mantener radio fijo
+    } else {
+        const float guess = std::max(20.f, 0.10f * static_cast<float>(fr.cols));
+        e = DiscArcFit::fitDisc(g, full, refCenter, guess, 3.f);
+    }
+
     if (!e.ok || e.radius <= 0.f) {
-        emit statusMessage(tr("No se ha podido ajustar el círculo del disco en esta foto"), 0);
+        emit statusMessage(tr("No se ha podido ajustar el c\u00edrculo del disco en esta foto"), 0);
         AppLog::error(tr("Ajuste del disco fallido en la foto %1").arg(current_ + 1));
         return;
     }
-    AppLog::info(tr("Disco ajustado en la foto %1 (%2,%3 r%4, arco %5°)")
+    AppLog::info(tr("Disco ajustado en la foto %1 (%2,%3 r%4, arco %5\u00b0)")
                      .arg(current_ + 1)
                      .arg(e.center.x, 0, 'f', 0)
                      .arg(e.center.y, 0, 'f', 0)
@@ -1853,6 +2011,9 @@ void PhotoPanel::runTracking()
         if (manualFixed_[i])
             mask[i] = true;
 
+    // Modo foto a foto: DiscArcFit independiente por foto (mantiene la
+    // secuencia). El modo secuencial (DiscTracker) queda disponible en el
+    // worker pero no se selecciona por defecto.
     worker_ = new PhotoTrackWorker(paths, seedCircle_, seedIndex_, displayMaxDim_,
                                    DiscTrackerParams(), trackingProfile_,
                                    methodOverrides_, mask, this,

@@ -121,6 +121,10 @@ private slots:
     void onRoiSelected(const QRect& rect);
     void onCircleSelected(const QPointF& center, double radius);
     void onFitDisc();
+    void showFilmstripMenu(const QPoint& pos);
+    void copyCircleFromFrame(int64_t index);
+    void pasteCircleToFrame(int64_t index);
+    void copyCircleFromPrevious();
     void onLockToggle(bool locked);
     void runExportDialog(bool toVideo);
     void startNew();
@@ -235,6 +239,8 @@ private:
     bool updatingBadges_ = false;
     CircleF seedCircle_;
     bool hasSeedCircle_ = false;
+    CircleF copiedCircle_;
+    bool hasCopiedCircle_ = false;
     int64_t seedIndex_ = 0;
     std::vector<DiscTrack> tracks_;
     bool analyzed_ = false;

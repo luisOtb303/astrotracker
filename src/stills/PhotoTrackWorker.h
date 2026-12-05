@@ -114,7 +114,7 @@ private:
         cv::Point2f prevCenter = seed_.center;
         float prevRadius = seed_.radius;
         // hasPrev: tenemos una posici?n de referencia (semilla o detecci?n).
-        // hasConfirmedPrev: la referencia viene de una detecci?n real, no solo
+        // hasConfirmedPrev: la referencia viene de una detección real, no solo
         // de la semilla (importa cuando la semilla est? lejos del frame actual).
         bool hasPrev = (seed_.radius > 0.f);
         bool hasConfirmedPrev = false;
@@ -167,8 +167,8 @@ private:
                            : cv::Point2f(gray.cols * 0.5f, gray.rows * 0.5f));
 
         // Cuando el radio es conocido (semilla de eclipse/Sol-Luna), se ajusta
-        // un c?rculo de radio FIJO: el centro del disco solar sigue siendo el
-        // mismo aunque la Luna lo tape. No se deja derivar el radio (eso hac?a
+        // un círculo de radio FIJO: el centro del disco solar sigue siendo el
+        // mismo aunque la Luna lo tape. No se deja derivar el radio (eso hacía
         // que el ajuste se "pegara" al blob de la luna/cresciente). Sin radio
         // conocido se usa el barrido de radio como semilla.
         DiscArcEstimate e;
@@ -178,9 +178,9 @@ private:
             e = DiscArcFit::fitDisc(gray, full, prior, radius, 3.f);
         }
 
-        // Gate de saturaci?n: un blob sobreexpuesto (p?xeles a 255) deforma el
-        // contorno; el ajuste de c?rculo sobre ese contorno no es fiable (el
-        // borde real del limbo se perdi?). En ese caso se cae a predicci?n.
+        // Gate de saturación: un blob sobreexpuesto (píxeles a 255) deforma el
+        // contorno; el ajuste de círculo sobre ese contorno no es fiable (el
+        // borde real del limbo se perdió. En ese caso se cae a predicción.
         bool saturated = false;
         if (fixedRadius && e.ok) {
             const int rWin = std::max(8, cvRound(radius * 1.6f));
@@ -191,12 +191,12 @@ private:
                 cv::Mat roi = gray(win);
                 const int sat = cv::countNonZero(roi >= 250);
                 const float discArea = static_cast<float>(CV_PI) * radius * radius;
-                // Mucha saturaci?n respecto al ?rea del disco => contorno quemado.
+                // Mucha saturación respecto al área del disco => contorno quemado.
                 saturated = discArea > 0.f && sat > 0.35f * discArea;
             }
         }
 
-        // Si la referencia es solo la semilla (no una detecci?n confirmada),
+        // Si la referencia es solo la semilla (no una detección confirmada),
         // no limitar por salto: la foto puede estar lejos de la semilla.
         const float maxJump = fixedRadius ? std::max(80.f, radius * 1.5f)
                                           : std::max(120.f, radius * 2.0f);
@@ -216,25 +216,25 @@ private:
             t.confidence = std::min(1.0f, static_cast<float>(e.support) / 50.0f);
             t.method = fixedRadius ? DiscMethod::KnownRadius : DiscMethod::ArcBlob;
 
-            // Radio conocido: nunca actualizar el radio desde la detecci?n.
+            // Radio conocido: nunca actualizar el radio desde la detección.
             // Sin radio conocido, solo aceptar el radio nuevo si es plausible.
             if (!fixedRadius) {
                 if (hasPrev && std::abs(e.radius - prevRadius) > 5.0f)
                     t.status = TrackStatus::UNCERTAIN;
-                // Solo consolidar el prior cuando la detecci?n es fiable.
+                // Solo consolidar el prior cuando la detección es fiable.
                 prevCenter = e.center;
                 prevRadius = e.radius;
                 hasPrev = true;
                 hasConfirmedPrev = true;
             } else {
-                // Detecci?n fiable con radio fijo: actualizar solo el centro.
+                // Detección fiable con radio fijo: actualizar solo el centro.
                 prevCenter = e.center;
                 hasPrev = true;
                 hasConfirmedPrev = true;
             }
         } else if (hasPrev || fixedRadius) {
-            // Detecci?n mala (arco insuficiente, salto, o saturaci?n): mantener
-            // la predicci?n/?ltimo centro conocido. NO envenenar el prior.
+            // Detección mala (arco insuficiente, salto, o saturación): mantener
+            // la predicción/último centro conocido. NO envenenar el prior.
             const cv::Point2f keepCenter = hasPrev ? prevCenter : seed_.center;
             const float keepRadius = fixedRadius ? seed_.radius : prevRadius;
             t.center = keepCenter;
@@ -243,7 +243,7 @@ private:
             t.predicted = true;
             t.confidence = 0.0f;
             t.method = DiscMethod::Prediction;
-            // prevCenter/prevRadius NO se actualizan con una detecci?n mala.
+            // prevCenter/prevRadius NO se actualizan con una detección mala.
             if (!hasPrev && fixedRadius) {
                 prevCenter = seed_.center;
                 prevRadius = seed_.radius;
@@ -261,7 +261,7 @@ private:
         const QString state = t.predicted
             ? QStringLiteral("supuesta")
             : (t.status == TrackStatus::VALID
-                ? QStringLiteral("v?lida")
+                ? QStringLiteral("válida")
                 : QStringLiteral("dudosa"));
         AppLog::info(
             QStringLiteral("foto %1/%2 - %3 -> %4 (%5,%6,r%7) - %8 %9%%10")
