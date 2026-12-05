@@ -2,6 +2,7 @@
 
 #include "common/AppLog.h"
 #include "common/CircleF.h"
+#include "stills/ParallelFrameReader.h"
 #include "stills/PhotoSequenceReader.h"
 #include "tracking/DiscArcFit.h"
 #include "tracking/DiscTracker.h"
@@ -9,9 +10,12 @@
 #include <QStringList>
 #include <QThread>
 #include <QVector>
+#include <algorithm>
 #include <atomic>
 #include <map>
+#include <numeric>
 #include <opencv2/imgproc.hpp>
+#include <vector>
 
 // Worker en hilo separado que sigue el disco foto a foto sobre una secuencia
 // abierta localmente (no comparte el lector de la UI). Dos modos:
@@ -93,25 +97,44 @@ private:
 
     void runPhotoByPhoto(PhotoSequenceReader& reader, QVector<double>& res, int64_t n)
     {
+        // Decodificar por delante en varios hilos y seguir en orden: cada foto
+        // se procesa exactamente igual que antes, pero el demosaico de las
+        // siguientes ya está hecho cuando le toca el turno a su detección.
+        std::vector<int64_t> order(static_cast<size_t>(n));
+        std::iota(order.begin(), order.end(), int64_t{0});
+        const int threads =
+            ParallelFrameReader::recommendedThreads(reader.width(), reader.height());
+        ParallelFrameReader frames(
+            std::move(order),
+            [&reader, this](int64_t idx, cv::Mat& out) {
+                return reader.readAt(idx, out, analysisDim_);
+            },
+            threads, threads + 1);
+
         cv::Point2f prevCenter = seed_.center;
         float prevRadius = seed_.radius;
         bool hasPrev = (seed_.radius > 0.f);
 
         for (int64_t i = 0; i < n && !stop_.load(); ++i) {
-            trackOnePhotoByPhoto(i, reader, res, n, prevCenter, prevRadius, hasPrev);
+            emit photoProcessed(i);
+            cv::Mat frame;
+            const bool ok = frames.waitFor(static_cast<size_t>(i), frame);
+            if (!ok && stop_.load())
+                break;
+            trackOnePhotoByPhoto(i, frame, ok, reader, res, prevCenter, prevRadius, hasPrev);
             emit progress(static_cast<int>(i + 1), static_cast<int>(n));
         }
+        if (stop_.load())
+            frames.requestStop();
     }
 
-    void trackOnePhotoByPhoto(int64_t i, PhotoSequenceReader& reader,
-                              QVector<double>& res, int64_t n,
+    void trackOnePhotoByPhoto(int64_t i, const cv::Mat& frame, bool frameOk,
+                              PhotoSequenceReader& reader, QVector<double>& res,
                               cv::Point2f& prevCenter, float& prevRadius, bool& hasPrev)
     {
         const bool locked = locked_.size() > static_cast<size_t>(i) && locked_[i];
-        emit photoProcessed(i);
 
-        cv::Mat frame;
-        if (!reader.readAt(i, frame, analysisDim_)) {
+        if (!frameOk || frame.empty()) {
             if (!locked) {
                 AppLog::warn(QStringLiteral("no se pudo leer la foto %1 · %2")
                                  .arg(i + 1)
@@ -175,7 +198,7 @@ private:
         AppLog::info(
             QStringLiteral("foto %1/%2 · %3 → %4 (%5,%6,r%7) · %8 %9%")
                 .arg(i + 1)
-                .arg(n)
+                .arg(reader.count())
                 .arg(QString::fromStdString(reader.fileName(i)))
                 .arg(state)
                 .arg(t.center.x, 0, 'f', 0)
@@ -208,11 +231,10 @@ private:
             return it != overrides_.end() ? it->second : DiscMethod::Prediction;
         };
 
-        const auto trackOne = [&](int64_t i, DiscTracker& tracker) {
+        const auto trackOne = [&](int64_t i, const cv::Mat& frame, bool frameOk,
+                                  DiscTracker& tracker) {
             const bool locked = locked_.size() > static_cast<size_t>(i) && locked_[i];
-            emit photoProcessed(i);
-            cv::Mat frame;
-            if (reader.readAt(i, frame, analysisDim_)) {
+            if (frameOk && !frame.empty()) {
                 tracker.setSingleMethod(methodFor(i));
                 const DiscTrack t = tracker.track(frame);
                 const QString state = t.predicted
@@ -260,22 +282,61 @@ private:
             }
         };
 
-        DiscTracker forward(params_);
-        forward.setProfile(profile_);
-        forward.init(seed_.center, seed_.radius);
-        for (int64_t i = start; i < n && !stop_.load(); ++i) {
-            trackOne(i, forward);
-            emit progress(static_cast<int>(i - start + 1), static_cast<int>(n));
+        const int threads =
+            ParallelFrameReader::recommendedThreads(reader.width(), reader.height());
+        const auto readFrame = [&reader, this](int64_t idx, cv::Mat& out) {
+            return reader.readAt(idx, out, analysisDim_);
+        };
+
+        // Hacia delante: decodificado en paralelo, seguimiento en orden.
+        {
+            std::vector<int64_t> order;
+            order.reserve(static_cast<size_t>(n - start));
+            for (int64_t i = start; i < n; ++i)
+                order.push_back(i);
+            ParallelFrameReader frames(order, readFrame, threads, threads + 1);
+
+            DiscTracker forward(params_);
+            forward.setProfile(profile_);
+            forward.init(seed_.center, seed_.radius);
+            for (size_t k = 0; k < order.size() && !stop_.load(); ++k) {
+                const int64_t i = order[k];
+                emit photoProcessed(i);
+                cv::Mat frame;
+                const bool ok = frames.waitFor(k, frame);
+                if (!ok && stop_.load())
+                    break;
+                trackOne(i, frame, ok, forward);
+                emit progress(static_cast<int>(i - start + 1), static_cast<int>(n));
+            }
+            if (stop_.load())
+                frames.requestStop();
         }
 
+        // Hacia atrás desde la semilla. El orden de consumo es descendente, así
+        // que el lector se construye con esa misma lista.
         {
+            std::vector<int64_t> order;
+            order.reserve(static_cast<size_t>(start));
+            for (int64_t i = start - 1; i >= 0; --i)
+                order.push_back(i);
+            ParallelFrameReader frames(order, readFrame, threads, threads + 1);
+
             DiscTracker backward(params_);
             backward.setProfile(profile_);
             backward.init(seed_.center, seed_.radius);
-            for (int64_t i = start - 1; i >= 0 && !stop_.load(); --i) {
-                trackOne(i, backward);
+            for (size_t k = 0; k < order.size() && !stop_.load(); ++k) {
+                const int64_t i = order[k];
+                emit photoProcessed(i);
+                cv::Mat frame;
+                const bool ok = frames.waitFor(k, frame);
+                if (!ok && stop_.load())
+                    break;
+                trackOne(i, frame, ok, backward);
                 emit progress(static_cast<int>(start - i + (n - start)), static_cast<int>(n));
             }
+            if (stop_.load())
+                frames.requestStop();
         }
     }
 

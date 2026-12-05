@@ -109,7 +109,10 @@ bool PhotoSequenceReader::readAt(int64_t idx, cv::Mat& out, int maxDim) const
         if (maxDim > 0 && loadCachedAnalysis(path, maxDim, out))
             return true;
         cv::Mat m;
-        if (!RawDecoder::decode(path, m, true, maxDim, hot_))
+        // 8 bits: esta imagen es de trabajo (análisis/visor), nunca se guarda
+        // en 16 (la exportación a máxima calidad usa readFullRes). Decodificar
+        // en 8 evita la conversión posterior y mueve la mitad de memoria.
+        if (!RawDecoder::decode(path, m, false, maxDim, hot_))
             return false;
         toBgr8Faithful(m);
         if (maxDim > 0)
@@ -144,14 +147,49 @@ bool PhotoSequenceReader::readFullRes(int64_t idx, cv::Mat& out) const
     return !out.empty();
 }
 
-bool PhotoSequenceReader::thumbnail(int64_t idx, cv::Mat& out, int maxDim) const
+// Igual que readFullRes pero ya en BGR8: la exportación convierte a 8 bits de
+// todas formas, así que decodificar directo en 8 ahorra la imagen intermedia de
+// 16 bits (en un sensor de 45 MP son cientos de MB por foto).
+bool PhotoSequenceReader::readFullRes8(int64_t idx, cv::Mat& out) const
 {
     if (idx < 0 || idx >= count())
         return false;
     const std::string& path = paths_[static_cast<size_t>(idx)];
     if (isRawExt(path))
+        return RawDecoder::decode(path, out, false, 0, hot_);
+    if (!readFullRes(idx, out))
+        return false;
+    toBgr8Faithful(out);
+    return true;
+}
+
+bool PhotoSequenceReader::thumbnail(int64_t idx, cv::Mat& out, int maxDim) const
+{
+    if (idx < 0 || idx >= count())
+        return false;
+    return thumbnailPath(paths_[static_cast<size_t>(idx)], out, maxDim);
+}
+
+bool PhotoSequenceReader::thumbnailPath(const std::string& path, cv::Mat& out, int maxDim)
+{
+    if (isRawExt(path))
         return RawDecoder::thumbnail(path, out, maxDim);
-    return readAt(idx, out, maxDim);
+
+    // JPG/PNG/TIFF: se lee y reduce sin pasar por la caché de análisis (una
+    // miniatura de 240 px no merece una entrada en disco ni sincroniza hilos).
+    cv::Mat img = cv::imread(path, cv::IMREAD_UNCHANGED);
+    if (img.empty())
+        return false;
+    toBgr8Faithful(img);
+    if (maxDim > 0) {
+        const int longest = std::max(img.cols, img.rows);
+        if (longest > maxDim) {
+            const double scale = static_cast<double>(maxDim) / longest;
+            cv::resize(img, img, cv::Size(), scale, scale, cv::INTER_AREA);
+        }
+    }
+    out = img;
+    return true;
 }
 
 std::string PhotoSequenceReader::fileName(int64_t idx) const
@@ -201,7 +239,8 @@ void PhotoSequenceReader::initAnalysisCache()
 // Nombre de entrada de caché auto-invalidable: incluye mtime y tamaño del
 // original; si la foto cambia, cambia el nombre y la entrada vieja se olvida.
 // El prefijo de versión invalida en bloque las entradas generadas con un
-// procesado RAW distinto (p. ej. antes de desactivar el auto-brillo).
+// procesado RAW distinto (p. ej. antes de desactivar el auto-brillo, o antes
+// de decodificar en 8 bits en lugar de 16).
 //
 // El filtro de píxeles calientes forma parte de la decodificación, así que su
 // estado y su umbral entran también en la clave: sin esto, mover el deslizador
@@ -229,7 +268,7 @@ std::string PhotoSequenceReader::cacheEntryPath(const std::string& srcPath,
                                : std::string("hpoff");
     fs::path entry =
         fs::path(analysisCacheDir_) /
-        ("v3." + p.stem().string() + ext + "." + std::to_string(mtime) + "." +
+        ("v4." + p.stem().string() + ext + "." + std::to_string(mtime) + "." +
          std::to_string(size) + "." + std::to_string(maxDim) + "." + hp + ".jpg");
     return entry.string();
 }

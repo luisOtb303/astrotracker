@@ -7,6 +7,26 @@ versionado es [SemVer](https://semver.org/lang/es/) (MAJOR.MINOR.PATCH).
 
 ## [Unreleased]
 
+### Performance
+
+- **Exportación de fotos y apertura de carpetas mucho más rápidas**: el
+  decodificado RAW (demosaico) se reparte entre varios hilos con entrega en
+  orden, así que cada foto se procesa exactamente igual que antes pero mientras
+  se decodifica la siguiente. En una secuencia de prueba de 6 CR2 de 18 MP la
+  exportación en frío bajó de 4,3 s a 1,49 s por foto (y a 0,13 s con la caché
+  de análisis ya generada). Solo se decodifican las fotos seleccionadas, la
+  caché de análisis se guarda en 8 bits (lo que consumen visor, seguimiento y
+  exportador) y ya no se vuelve a leer, ajustar y centrar cada foto en el hilo
+  de UI mientras el worker trabaja.
+- **Miniaturas del filmstrip en segundo plano**: se generan con reducción DCT
+  de la vista previa embebida del RAW y en varios hilos, de modo que abrir una
+  carpeta grande muestra la ventana al instante y las miniaturas van
+  apareciendo solas. El seguimiento foto a foto usa el mismo decodificado en
+  paralelo sin cambiar su lógica de detección.
+- El vídeo MP4 usa x264 multihilo con calidad constante (CRF 18, preset
+  `medium`) en lugar de un bitrate fijo, con un `AVPacket` reutilizado por
+  fotograma.
+
 ## [0.7.0] - 2026-10-05
 
 ### Added

@@ -47,8 +47,16 @@ public:
     // exportación a máxima calidad. Los RAW se devuelven a 16 bits.
     bool readFullRes(int64_t idx, cv::Mat& out) const;
 
+    // readFullRes ya convertido a BGR8 (mismo mapeo fiel): la exportación
+    // escribe 8 bits, así que evita la imagen intermedia de 16 bits.
+    bool readFullRes8(int64_t idx, cv::Mat& out) const;
+
     // Miniatura rápida para filmstrips (RAW: miniatura embebida del archivo).
     bool thumbnail(int64_t idx, cv::Mat& out, int maxDim = 0) const;
+    // Igual que thumbnail() pero a partir de una ruta suelta. No toca la caché
+    // de análisis en disco, así que se puede llamar desde varios hilos (lo usa
+    // el generador de miniaturas del filmstrip).
+    static bool thumbnailPath(const std::string& path, cv::Mat& out, int maxDim = 0);
 
     std::string fileName(int64_t idx) const;
     std::string filePath(int64_t idx) const;

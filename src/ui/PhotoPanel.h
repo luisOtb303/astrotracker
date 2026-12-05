@@ -23,6 +23,7 @@ class VideoView;
 class PhotoTrackWorker;
 class PhotoExportWorker;
 class PhotoFrameLoader;
+class ThumbnailLoader;
 class AdjustWorker;
 class ImageAdjustPanel;
 class PhotoFilmstrip;
@@ -126,6 +127,7 @@ private slots:
     void onFilmstripChanged(QListWidgetItem* item);
     void onPhotoProcessed(int64_t index);
     void onFrameReady(int64_t index, const cv::Mat& frame);
+    void onThumbReady(int64_t index, const cv::Mat& thumb);
     void setDrawModeCircle(bool circle);
     void runTracking();
     void stopTracking();
@@ -148,6 +150,7 @@ private:
     void setTrackingBusy(bool busy);
     void updateFilmstripBadges();
     void refreshThumbnailCircles();
+    void updateThumbnailIcon(int64_t index);
     void showCurrentSync();
     void ensureLoader();
     void updateViewerCircles(const cv::Mat& frame);
@@ -238,11 +241,17 @@ private:
     PhotoTrackWorker* worker_ = nullptr;
     PhotoExportWorker* exportWorker_ = nullptr;
     PhotoFrameLoader* loader_ = nullptr;
+    ThumbnailLoader* thumbLoader_ = nullptr;
+    // Miniaturas recibidas del generador en segundo plano (progreso).
+    int thumbsLoaded_ = 0;
     AdjustWorker* adjustWorker_ = nullptr;
 
     int64_t current_ = 0;
     int displayMaxDim_ = 1600;
     int thumbMaxDim_ = 240;
+    // Última vez que se actualizó el texto de estado por foto procesada; evita
+    // refrescos a 300 Hz durante una secuencia larga.
+    qint64 lastPhotoStatusMs_ = 0;
     QStringList recentFolders_;
     QString lastDir_;
 };

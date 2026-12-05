@@ -3,6 +3,7 @@
 #include "common/AppLog.h"
 #include "common/ImageAdjust.h"
 #include "processing/BorderHandler.h"
+#include "stills/ParallelFrameReader.h"
 #include "video/FFmpegVideoWriter.h"
 
 #include <QDir>
@@ -11,28 +12,12 @@
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
+#include <numeric>
+#include <vector>
 
 namespace {
-
-// Los RAW devueltos por readFullRes pueden ser de 16 bits; se convierten a
-// BGR8 para el centrado y la codificación. Mapeo fiel (dividir por 257,
-// 65535→255), igual que en PhotoSequenceReader: determinista entre fotos.
-cv::Mat toBgr8(const cv::Mat& m)
-{
-    if (m.empty())
-        return m;
-    cv::Mat out;
-    if (m.depth() != CV_8U) {
-        const double alpha = (m.depth() == CV_16U) ? 1.0 / 257.0 : 1.0;
-        m.convertTo(out, CV_8U, alpha);
-    } else {
-        out = m;
-    }
-    if (out.channels() == 1)
-        cv::cvtColor(out, out, cv::COLOR_GRAY2BGR);
-    return out;
-}
 
 QSize canvasOf(PhotoExportWorker::Resolution r)
 {
@@ -53,16 +38,21 @@ QSize canvasOf(PhotoExportWorker::Resolution r)
 // Escala `src` para que quepa en el lienzo y rellena con negro hasta el tamaño
 // exacto del lienzo (mantiene la relación de aspecto). Los vídeos exigen un
 // tamaño fijo para todos los frames.
+//
+// No copia si ya tiene el tamaño del lienzo (devolver un clon era un frame
+// entero de más por foto) y usa interpolación lineal al ampliar: INTER_AREA
+// está pensado para reducir, no para ampliar.
 cv::Mat fitToCanvas(const cv::Mat& src, const QSize& canvas)
 {
-    if (canvas.isEmpty())
-        return src.clone();
+    if (src.empty() || canvas.isEmpty())
+        return src;
     if (src.cols == canvas.width() && src.rows == canvas.height())
-        return src.clone();
+        return src;
     const double s = std::min(static_cast<double>(canvas.width()) / src.cols,
                               static_cast<double>(canvas.height()) / src.rows);
     cv::Mat scaled;
-    cv::resize(src, scaled, cv::Size(), s, s, cv::INTER_AREA);
+    cv::resize(src, scaled, cv::Size(), s, s,
+               s > 1.0 ? cv::INTER_LINEAR : cv::INTER_AREA);
     cv::Mat out(canvas.height(), canvas.width(), src.type(), cv::Scalar::all(0));
     scaled.copyTo(out(cv::Rect((out.cols - scaled.cols) / 2,
                                (out.rows - scaled.rows) / 2,
@@ -72,14 +62,22 @@ cv::Mat fitToCanvas(const cv::Mat& src, const QSize& canvas)
 
 // Brillo medio de la zona central (donde está el disco al centrar). Se usa
 // como referencia para normalizar el brillo y evitar el parpadeo entre fotos.
+// Se mide sobre una versión reducida: en Original el frame completo son decenas
+// de megapíxeles y la media no cambia por escalarlo.
 double centralMean(const cv::Mat& bgr)
 {
+    cv::Mat small = bgr;
+    const int longest = std::max(bgr.cols, bgr.rows);
+    if (longest > 512) {
+        const double s = 512.0 / longest;
+        cv::resize(bgr, small, cv::Size(), s, s, cv::INTER_AREA);
+    }
     cv::Mat g;
-    cv::cvtColor(bgr, g, cv::COLOR_BGR2GRAY);
+    cv::cvtColor(small, g, cv::COLOR_BGR2GRAY);
     const int x0 = g.cols * 3 / 10;
     const int y0 = g.rows * 3 / 10;
-    const int w = g.cols * 4 / 10;
-    const int h = g.rows * 4 / 10;
+    const int w = std::max(1, g.cols * 4 / 10);
+    const int h = std::max(1, g.rows * 4 / 10);
     return cv::mean(g(cv::Rect(x0, y0, w, h)))[0];
 }
 
@@ -121,16 +119,21 @@ void PhotoExportWorker::run()
                      .arg(n)
                      .arg(toVideo ? QStringLiteral("MP4") : QStringLiteral("imágenes"))
                      .arg(outDesc));
+
     QSize canvas = canvasOf(settings_.resolution);
     if (toVideo && canvas.isEmpty()) {
-        // Vídeo sin lienzo estándar: se fija el tamaño de la primera foto para
-        // que todos los frames tengan el mismo tamaño.
-        cv::Mat f0;
-        if (settings_.resolution == Resolution::Original)
-            reader.readFullRes(0, f0);
-        else
-            reader.readAt(0, f0, analysisDim_);
-        canvas = QSize(f0.cols, f0.rows);
+        // Vídeo a tamaño nativo: las dimensiones ya vienen de la cabecera del
+        // primer archivo, no hace falta decodificar una foto solo para medirla.
+        if (reader.width() > 0 && reader.height() > 0) {
+            canvas = QSize(reader.width(), reader.height());
+        } else {
+            cv::Mat f0;
+            if (settings_.resolution == Resolution::Original)
+                reader.readFullRes8(0, f0);
+            else
+                reader.readAt(0, f0, analysisDim_);
+            canvas = QSize(f0.cols, f0.rows);
+        }
     }
 
     std::unique_ptr<FFmpegVideoWriter> writer;
@@ -146,48 +149,77 @@ void PhotoExportWorker::run()
     }
 
     const BorderMode mode = settings_.borderMode == 1 ? BorderMode::Replicate : BorderMode::Black;
-    const int total = static_cast<int>(n);
     const int interp = toVideo ? std::max(0, settings_.interp) : 0;
     const bool normBright = toVideo && settings_.normalizeBrightness;
+
+    // Solo se decodifican las fotos seleccionadas: antes se leía cada foto y se
+    // descartaba después, pagando el decodificado igual.
+    std::vector<int64_t> indices;
+    indices.reserve(static_cast<size_t>(n));
+    for (int64_t i = 0; i < n; ++i) {
+        const bool selected =
+            selection_.empty() || (i < static_cast<int64_t>(selection_.size()) &&
+                                   selection_[static_cast<size_t>(i)]);
+        if (selected)
+            indices.push_back(i);
+    }
+    const int total = static_cast<int>(indices.size());
+    if (total == 0) {
+        emit finished(false, QStringLiteral("No hay fotos seleccionadas"), 0);
+        return;
+    }
+
+    const bool original = settings_.resolution == Resolution::Original;
+    const int threads = ParallelFrameReader::recommendedThreads(reader.width(),
+                                                               reader.height());
+    ParallelFrameReader frames(
+        indices,
+        [&reader, original, this](int64_t idx, cv::Mat& out) {
+            return original ? reader.readFullRes8(idx, out)
+                            : reader.readAt(idx, out, analysisDim_);
+        },
+        threads, threads + 1);
+
     double refMean = 0.0;
     bool haveRef = false;
-    cv::Mat prevOut;
+    cv::Mat prevCanvas;
     bool havePrev = false;
     int done = 0;
     int written = 0;
 
-    for (int64_t i = 0; i < n; ++i) {
-        if (stop_.load())
+    for (size_t pos = 0; pos < indices.size(); ++pos) {
+        if (stop_.load()) {
+            frames.requestStop();
             break;
+        }
 
+        const int64_t i = indices[pos];
         emit photoProcessed(i);
-        const bool selected =
-            selection_.empty() || (i < static_cast<int64_t>(selection_.size()) &&
-                                   selection_[static_cast<size_t>(i)]);
-        if (!selected)
-            continue;
-        const bool hasTrack = i < static_cast<int64_t>(tracks_.size()) &&
-                              tracks_[static_cast<size_t>(i)].radius > 0.f;
-        AppLog::info(QStringLiteral("procesando %1 → %2")
-                         .arg(QString::fromStdString(reader.fileName(i)))
-                         .arg(hasTrack ? QStringLiteral("centrando")
-                                       : QStringLiteral("directo")));
 
         cv::Mat work;
-        double scale = 1.0;
-        if (settings_.resolution == Resolution::Original) {
-            if (!reader.readFullRes(i, work)) {
-                AppLog::warn(QStringLiteral("no se pudo leer la foto %1").arg(i + 1));
-                continue;
+        if (!frames.waitFor(pos, work)) {
+            if (!stop_.load()) {
+                AppLog::warn(QStringLiteral("no se pudo leer la foto %1")
+                                 .arg(QString::fromStdString(reader.fileName(i))));
             }
-            work = toBgr8(work);
+            continue;
+        }
+
+        const bool hasTrack = i < static_cast<int64_t>(tracks_.size()) &&
+                              tracks_[static_cast<size_t>(i)].radius > 0.f;
+        if (pos % 10 == 0 || total <= 10) {
+            AppLog::info(QStringLiteral("procesando %1 (%2/%3) → %4")
+                             .arg(QString::fromStdString(reader.fileName(i)))
+                             .arg(done + 1)
+                             .arg(total)
+                             .arg(hasTrack ? QStringLiteral("centrando")
+                                           : QStringLiteral("directo")));
+        }
+
+        double scale = 1.0;
+        if (original) {
             const double nativeMax = std::max(work.cols, work.rows);
             scale = (analysisDim_ > 0 && nativeMax > 0) ? nativeMax / analysisDim_ : 1.0;
-        } else {
-            if (!reader.readAt(i, work, analysisDim_)) {
-                AppLog::warn(QStringLiteral("no se pudo leer la foto %1").arg(i + 1));
-                continue;
-            }
         }
 
         // Ajuste de imagen antes del centrado/normalización.
@@ -196,7 +228,10 @@ void PhotoExportWorker::run()
         const auto it = settings_.photoAdjusts.find(static_cast<int>(i));
         if (it != settings_.photoAdjusts.end())
             adj = it->second;
-        work = img::apply(work, adj);
+        // Un ajuste neutro devolvía un clon del frame completo: si no hay nada
+        // que aplicar, se sigue con la imagen ya decodificada.
+        if (!adj.isDefault() || !settings_.hotMask.empty())
+            work = img::apply(work, adj, settings_.hotMask);
 
         // Centrado igual que el visor; las fotos sin resultado válido se
         // exportan sin desplazar (regla: nunca descartar frames).
@@ -208,15 +243,22 @@ void PhotoExportWorker::run()
                                      work.rows / 2.0f - center.y);
             out = BorderHandler::apply(work, offset, mode);
         } else {
-            out = work.clone();
+            // Sin desplazamiento no hace falta copiar: `out` comparte los datos
+            // de `work` (que sigue vivo por el contador de referencias).
+            out = work;
         }
+
+        // Ajustar al lienzo antes del fundido: los intermedios se calculan al
+        // tamaño final (en Original el fundido a resolución nativa era una
+        // operación de decenas de megapíxeles por cada fotograma extra).
+        cv::Mat frame = fitToCanvas(out, canvas);
 
         // Normalización de brillo: todas las fotos al brillo medio de la
         // primera, para que la transición no "parpadee". Con tope de ganancia:
         // una foto mucho más oscura (totalidad) se ajusta como máximo ×3 y
         // nunca hasta saturarla.
         if (normBright) {
-            const double m = centralMean(out);
+            const double m = centralMean(frame);
             if (!haveRef) {
                 refMean = m;
                 haveRef = true;
@@ -231,7 +273,8 @@ void PhotoExportWorker::run()
                                          .arg(QString::fromStdString(reader.fileName(i)))
                                          .arg(k, 0, 'f', 2)
                                          .arg(capped, 0, 'f', 2));
-                    out = out * capped;
+                    // In-place: evita una imagen float del tamaño del lienzo.
+                    frame.convertTo(frame, -1, capped);
                 }
             }
         }
@@ -246,21 +289,22 @@ void PhotoExportWorker::run()
                     const double t = static_cast<double>(j) / (interp + 1);
                     const double u = t * t * (3.0 - 2.0 * t); // smoothstep
                     cv::Mat f;
-                    cv::addWeighted(prevOut, 1.0 - u, out, u, 0.0, f);
-                    f = fitToCanvas(f, canvas);
+                    cv::addWeighted(prevCanvas, 1.0 - u, frame, u, 0.0, f);
                     if (writer->write(f))
                         ++written;
                 }
             }
-            cv::Mat base = fitToCanvas(out, canvas);
-            if (writer->write(base))
+            if (writer->write(frame))
                 ++written;
-            AppLog::info(QStringLiteral("  frame %1/%2 → vídeo").arg(i + 1).arg(n));
+            prevCanvas = frame;
+            havePrev = true;
+            if (pos % 10 == 9 || pos + 1 == indices.size()) {
+                AppLog::info(QStringLiteral("  %1/%2 fotos → %3 frames")
+                                 .arg(pos + 1)
+                                 .arg(static_cast<int>(indices.size()))
+                                 .arg(written));
+            }
         } else {
-            out = fitToCanvas(out, canvas);
-            const QString stem = settings_.baseName.isEmpty()
-                                     ? QStringLiteral("centrada")
-                                     : settings_.baseName;
             const QString name = QStringLiteral("%1_%2.%3")
                                      .arg(stem)
                                      .arg(static_cast<long long>(i), 4, 10, QLatin1Char('0'))
@@ -270,13 +314,9 @@ void PhotoExportWorker::run()
             const std::vector<int> params = settings_.format == Format::Png
                                                 ? std::vector<int>{}
                                                 : std::vector<int>{cv::IMWRITE_JPEG_QUALITY, 95};
-            if (cv::imwrite(path.toStdString(), out, params))
+            if (cv::imwrite(path.toStdString(), frame, params))
                 ++written;
-            AppLog::info(QStringLiteral("  escrito %1").arg(path));
         }
-
-        prevOut = out;
-        havePrev = true;
 
         ++done;
         emit progress(done, total);
@@ -289,7 +329,9 @@ void PhotoExportWorker::run()
 
     const bool stopped = stop_.load();
     if (written > 0)
-        AppLog::info(QStringLiteral("Exportación finalizada: %1 fotos").arg(written));
+        AppLog::info(QStringLiteral("Exportación finalizada: %1 frames de %2 fotos")
+                         .arg(written)
+                         .arg(done));
     emit finished(!stopped, stopped ? QStringLiteral("Exportación detenida") : QString(),
                   written);
 }

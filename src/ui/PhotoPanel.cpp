@@ -10,16 +10,17 @@
 #include "stills/PhotoExportWorker.h"
 #include "stills/PhotoFrameLoader.h"
 #include "stills/PhotoTrackWorker.h"
+#include "stills/ThumbnailLoader.h"
 #include "tracking/DiscArcFit.h"
 #include "ui/PhotoFilmstrip.h"
 #include "ui/VideoView.h"
 
 #include <QAction>
 #include <QActionGroup>
-#include <QApplication>
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDateTime>
 #include <QDesktopServices>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -285,6 +286,8 @@ PhotoPanel::PhotoPanel(QWidget* parent)
 
 PhotoPanel::~PhotoPanel()
 {
+    if (thumbLoader_)
+        thumbLoader_->shutdown();
     if (adjustWorker_)
         adjustWorker_->shutdown();
 }
@@ -386,6 +389,12 @@ void PhotoPanel::clearSession()
         loader_->shutdown();
         loader_ = nullptr;
     }
+    if (thumbLoader_) {
+        thumbLoader_->shutdown();
+        thumbLoader_->deleteLater();
+        thumbLoader_ = nullptr;
+    }
+    thumbsLoaded_ = 0;
     current_ = 0;
     filmstrip_->clear();
     baseThumbs_.clear();
@@ -457,30 +466,67 @@ void PhotoPanel::buildFilmstrip()
 {
     const int64_t total = reader_.count();
     exportSelection_.assign(static_cast<size_t>(total), true);
-    emit workProgress(0, static_cast<int>(total));
-    emit statusMessage(tr("Generando miniaturas 0/%1...").arg(total));
 
+    // Crear las filas sin imagen es instantáneo. Las miniaturas se decodifican
+    // en segundo plano y llegan por onThumbReady según están listas, así que
+    // abrir una carpeta grande no bloquea la ventana mientras se generan.
     for (int64_t i = 0; i < total; ++i) {
-        cv::Mat thumb;
-        if (!reader_.thumbnail(i, thumb, thumbMaxDim_))
-            continue;
-        if (static_cast<size_t>(i) < baseThumbs_.size())
-            baseThumbs_[static_cast<size_t>(i)] = thumb;
-        auto* item = new QListWidgetItem(QIcon(matToPixmap(thumb)), QString());
+        auto* item = new QListWidgetItem(QString());
         item->setToolTip(QString::fromStdString(reader_.fileName(i)));
         item->setData(Qt::UserRole, static_cast<qlonglong>(i));
         item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
         item->setCheckState(Qt::Checked); // exportada por defecto
         filmstrip_->addItem(item);
-
-        emit workProgress(static_cast<int>(i + 1), static_cast<int>(total));
-        emit statusMessage(tr("Generando miniaturas %1/%2...").arg(i + 1).arg(total));
-        QApplication::processEvents();
     }
 
-    emit workProgress(-1, -1);
-    emit statusMessage(tr("%1 fotos cargadas").arg(total), 5000);
-    updateFilmstripBadges();
+    thumbsLoaded_ = 0;
+    emit workProgress(0, static_cast<int>(total));
+    emit statusMessage(tr("Generando miniaturas 0/%1...").arg(total));
+
+    if (thumbLoader_) {
+        thumbLoader_->shutdown();
+        thumbLoader_->deleteLater();
+        thumbLoader_ = nullptr;
+    }
+    QStringList paths;
+    paths.reserve(static_cast<int>(total));
+    for (int64_t i = 0; i < total; ++i)
+        paths.push_back(QString::fromStdString(reader_.filePath(i)));
+
+    auto* loader = new ThumbnailLoader(paths, thumbMaxDim_, this);
+    thumbLoader_ = loader;
+    connect(loader, &ThumbnailLoader::thumbReady, this, &PhotoPanel::onThumbReady,
+            Qt::QueuedConnection);
+    connect(loader, &QThread::finished, this, [this, loader] {
+        if (thumbLoader_ == loader) {
+            thumbLoader_ = nullptr;
+            emit workProgress(-1, -1);
+            emit statusMessage(tr("%1 fotos cargadas").arg(reader_.count()), 5000);
+            updateFilmstripBadges();
+        }
+        loader->deleteLater();
+    });
+    loader->start();
+}
+
+void PhotoPanel::onThumbReady(int64_t index, const cv::Mat& thumb)
+{
+    // Una carpeta abierta justo después de otra puede dejar miniaturas de la
+    // anterior en cola: solo valen las del generador activo.
+    if (sender() != thumbLoader_)
+        return;
+    if (thumb.empty() || index < 0 || index >= static_cast<int64_t>(baseThumbs_.size()))
+        return;
+    baseThumbs_[static_cast<size_t>(index)] = thumb;
+    updateThumbnailIcon(index);
+
+    ++thumbsLoaded_;
+    if (thumbsLoaded_ % 8 == 0 || thumbsLoaded_ == static_cast<int>(reader_.count())) {
+        emit workProgress(thumbsLoaded_, static_cast<int>(reader_.count()));
+        emit statusMessage(tr("Generando miniaturas %1/%2...")
+                               .arg(thumbsLoaded_)
+                               .arg(reader_.count()));
+    }
 }
 
 void PhotoPanel::updateFilmstripBadges()
@@ -518,24 +564,32 @@ void PhotoPanel::updateFilmstripBadges()
 
 void PhotoPanel::refreshThumbnailCircles()
 {
+    for (int i = 0; i < filmstrip_->count(); ++i)
+        updateThumbnailIcon(filmstrip_->item(i)->data(Qt::UserRole).toLongLong());
+}
+
+void PhotoPanel::updateThumbnailIcon(int64_t idx)
+{
+    if (idx < 0 || idx >= static_cast<int64_t>(baseThumbs_.size()))
+        return;
+    if (baseThumbs_[static_cast<size_t>(idx)].empty())
+        return; // aún no ha llegado su miniatura
+    QListWidgetItem* item = filmstrip_->item(static_cast<int>(idx));
+    if (!item)
+        return;
+
+    cv::Mat thumb = baseThumbs_[static_cast<size_t>(idx)].clone();
     const double s = displayMaxDim_ > 0 ? static_cast<double>(thumbMaxDim_) / displayMaxDim_ : 1.0;
-    for (int i = 0; i < filmstrip_->count(); ++i) {
-        QListWidgetItem* item = filmstrip_->item(i);
-        const int64_t idx = item->data(Qt::UserRole).toLongLong();
-        if (idx < 0 || idx >= static_cast<int64_t>(baseThumbs_.size()))
-            continue;
-        cv::Mat thumb = baseThumbs_[static_cast<size_t>(idx)].clone();
-        const bool hasTrack = analyzed_ && idx < static_cast<int64_t>(tracks_.size()) &&
-                              tracks_[static_cast<size_t>(idx)].radius > 0.f;
-        if (hasTrack) {
-            const DiscTrack& t = tracks_[static_cast<size_t>(idx)];
-            const cv::Point2f c(t.center.x * static_cast<float>(s),
-                                t.center.y * static_cast<float>(s));
-            const int r = std::max(1, static_cast<int>(t.radius * static_cast<float>(s)));
-            drawCircleOn(thumb, c, r, cv::Scalar(0, 210, 0), t.predicted);
-        }
-        item->setIcon(QIcon(matToPixmap(thumb)));
+    const bool hasTrack = analyzed_ && idx < static_cast<int64_t>(tracks_.size()) &&
+                          tracks_[static_cast<size_t>(idx)].radius > 0.f;
+    if (hasTrack) {
+        const DiscTrack& t = tracks_[static_cast<size_t>(idx)];
+        const cv::Point2f c(t.center.x * static_cast<float>(s),
+                            t.center.y * static_cast<float>(s));
+        const int r = std::max(1, static_cast<int>(t.radius * static_cast<float>(s)));
+        drawCircleOn(thumb, c, r, cv::Scalar(0, 210, 0), t.predicted);
     }
+    item->setIcon(QIcon(matToPixmap(thumb)));
 }
 
 void PhotoPanel::onItemActivated(QListWidgetItem* item)
@@ -1833,31 +1887,19 @@ void PhotoPanel::onPhotoProcessed(int64_t index)
 {
     if (index < 0 || index >= reader_.count())
         return;
+    // El worker ya ha leído la foto. Volver a decodificarla, ajustarla y
+    // redimensionarla en el hilo de UI duplicaba el trabajo por foto y, como la
+    // señal es queued, dejaba cientos de eventos en cola que mantenían la
+    // ventana ocupada mucho después de terminar el worker. Aquí solo se
+    // actualiza el texto, como mucho ~4 veces por segundo.
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (now - lastPhotoStatusMs_ < 250)
+        return;
+    lastPhotoStatusMs_ = now;
     emit statusMessage(tr("Procesando %1 (%2/%3)…")
                            .arg(QString::fromStdString(reader_.fileName(index)))
                            .arg(index + 1)
                            .arg(reader_.count()));
-
-    // Mostrar en vivo la foto que se está procesando, sin tocar current_ (la
-    // navegación y el loader siguen en su sitio; al terminar se restaura la
-    // foto actual). Izquierdo: original. Derecho: centrada si hay resultado;
-    // si no, directa (va mostrando el avance del cálculo).
-    cv::Mat frame;
-    if (reader_.readAt(index, frame, displayMaxDim_) && !frame.empty()) {
-        view_->setFrame(frame);
-        if (analyzed_ && index < static_cast<int64_t>(tracks_.size())) {
-            const DiscTrack& t = tracks_[static_cast<size_t>(index)];
-            if (t.radius > 0.f) {
-                resultView_->setFrame(
-                    centeredFrame(img::apply(frame, effectiveAdjust()), t));
-                resultView_->setCircle(QPointF(frame.cols / 2.0, frame.rows / 2.0),
-                                       t.radius, t.predicted);
-                return;
-            }
-        }
-        resultView_->setFrame(img::apply(frame, effectiveAdjust()));
-        resultView_->clearCircle();
-    }
 }
 
 void PhotoPanel::onFrameReady(int64_t index, const cv::Mat& frame)

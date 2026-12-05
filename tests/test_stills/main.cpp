@@ -95,6 +95,19 @@ int main()
     CHECK(reader.readAt(3, img));
     CHECK(img.cols == 100 && img.rows == 50);
 
+    // thumbnailPath decodifica por ruta (sin tocar la caché de análisis) y da
+    // el mismo resultado que thumbnail(idx). Es la ruta que usa el filmstrip
+    // desde varios hilos.
+    {
+        cv::Mat byIdx, byPath;
+        CHECK(reader.thumbnail(4, byIdx, 20));
+        CHECK(PhotoSequenceReader::thumbnailPath(reader.filePath(4), byPath, 20));
+        CHECK(!byPath.empty());
+        CHECK(byPath.size() == byIdx.size());
+        CHECK(byPath.type() == CV_8UC3);
+        CHECK(PhotoSequenceReader::thumbnailPath("no_existe_xyz.png", byPath, 20) == false);
+    }
+
     // readFullRes conserva la profundidad original.
     cv::Mat full;
     CHECK(reader.readFullRes(0, full));

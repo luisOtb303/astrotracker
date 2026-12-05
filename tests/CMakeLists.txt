@@ -387,6 +387,8 @@ add_executable(test_export test_export/main.cpp
   ../src/processing/BorderHandler.cpp
   ../src/stills/PhotoExportWorker.h
   ../src/stills/PhotoExportWorker.cpp
+  ../src/stills/ParallelFrameReader.h
+  ../src/stills/ParallelFrameReader.cpp
   ../src/stills/VideoExportWorker.h
   ../src/stills/VideoExportWorker.cpp
   ../src/stills/PhotoSequenceReader.h
@@ -502,3 +504,14 @@ target_compile_definitions(test_detectors PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_link_libraries(test_detectors PRIVATE ${OpenCV_LIBS})
 
 add_test(NAME test_detectors COMMAND test_detectors)
+
+# Decodificacion paralela con entrega en orden (exportacion de fotos).
+add_executable(test_parallelreader test_parallelreader/main.cpp
+  ../src/stills/ParallelFrameReader.h
+  ../src/stills/ParallelFrameReader.cpp)
+
+target_include_directories(test_parallelreader PRIVATE ../src)
+target_compile_definitions(test_parallelreader PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(test_parallelreader PRIVATE ${OpenCV_LIBS})
+
+add_test(NAME test_parallelreader COMMAND test_parallelreader)

@@ -159,6 +159,10 @@ add_executable(astrotracker WIN32
   src/stills/PhotoFrameLoader.cpp
   src/stills/PhotoExportWorker.h
   src/stills/PhotoExportWorker.cpp
+  src/stills/ParallelFrameReader.h
+  src/stills/ParallelFrameReader.cpp
+  src/stills/ThumbnailLoader.h
+  src/stills/ThumbnailLoader.cpp
   src/stills/PhotoProject.h
   src/stills/PhotoProject.cpp
   src/stills/ExifReader.h

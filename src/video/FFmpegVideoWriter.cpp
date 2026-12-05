@@ -23,12 +23,15 @@ struct FFmpegVideoWriter::Impl
     int64_t ptsCounter = 0;
     int64_t packetIndex = 0;
     std::deque<AVFrame*> pendingFrames;
+    AVPacket* pkt = nullptr;
 
     ~Impl()
     {
         for (AVFrame* f : pendingFrames)
             av_frame_free(&f);
         pendingFrames.clear();
+        if (pkt)
+            av_packet_free(&pkt);
         if (sws)
             sws_freeContext(sws);
         if (codec)
@@ -89,10 +92,15 @@ bool FFmpegVideoWriter::open(const std::string& path, int width, int height, dou
     d->codec->pix_fmt = AV_PIX_FMT_YUV420P;
     d->codec->gop_size = 12;
     d->codec->max_b_frames = 0; // sin B-frames: orden de presentación == orden de codificación
-    d->codec->thread_count = 1; // mono-hilo, sin buffering de frames
-    av_opt_set(d->codec->priv_data, "preset", "fast", 0);
-    av_opt_set(d->codec->priv_data, "tune", "zerolatency", 0);
-    d->codec->bit_rate = 4000000;
+    // Exportación offline: lo que importa es el rendimiento del codificador y
+    // la calidad por bit, no la latencia de una emisión en directo. x264
+    // reparte los fotogramas entre hilos (con max_b_frames = 0 el orden de
+    // paquetes sigue siendo el de presentación) y CRF da mejor calidad/tamaño
+    // que un bitrate fijo. Quitar `zerolatency` permite además el lookahead,
+    // que mejora el reparto de bits sin cambiar el orden de salida.
+    d->codec->thread_count = 0; // automático (todos los núcleos)
+    av_opt_set(d->codec->priv_data, "preset", "medium", 0);
+    av_opt_set_int(d->codec->priv_data, "crf", 18, 0);
     if (d->fmt->oformat->flags & AVFMT_GLOBALHEADER)
         d->codec->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
 
@@ -145,20 +153,21 @@ bool FFmpegVideoWriter::write(const cv::Mat& frameBgr)
     if (avcodec_send_frame(d->codec, fr) < 0)
         return false;
 
-    AVPacket* pkt = av_packet_alloc();
+    if (!d->pkt && !(d->pkt = av_packet_alloc()))
+        return false;
     bool written = true;
-    while (avcodec_receive_packet(d->codec, pkt) >= 0) {
+    while (avcodec_receive_packet(d->codec, d->pkt) >= 0) {
         // Sin B-frames el orden de salida es el de presentación; se asigna el
         // PTS por índice de paquete para que el flush no produzca AV_NOPTS_VALUE.
-        pkt->pts = d->packetIndex;
-        pkt->dts = d->packetIndex;
-        pkt->duration = 1; // una trama en la time_base del codec (1/fps)
+        d->pkt->pts = d->packetIndex;
+        d->pkt->dts = d->packetIndex;
+        d->pkt->duration = 1; // una trama en la time_base del codec (1/fps)
         ++d->packetIndex;
-        av_packet_rescale_ts(pkt, d->codec->time_base, d->stream->time_base);
-        pkt->stream_index = d->stream->index;
-        if (av_interleaved_write_frame(d->fmt, pkt) < 0)
+        av_packet_rescale_ts(d->pkt, d->codec->time_base, d->stream->time_base);
+        d->pkt->stream_index = d->stream->index;
+        if (av_interleaved_write_frame(d->fmt, d->pkt) < 0)
             written = false;
-        av_packet_unref(pkt);
+        av_packet_unref(d->pkt);
 
         // El frame deja de ser necesario cuando su paquete ya se ha emitido.
         if (!d->pendingFrames.empty()) {
@@ -166,7 +175,6 @@ bool FFmpegVideoWriter::write(const cv::Mat& frameBgr)
             d->pendingFrames.pop_front();
         }
     }
-    av_packet_free(&pkt);
 
     if (written)
         ++framesWritten_;
@@ -177,18 +185,20 @@ void FFmpegVideoWriter::close()
 {
     if (d->codec) {
         avcodec_send_frame(d->codec, nullptr);
-        AVPacket* pkt = av_packet_alloc();
-        while (avcodec_receive_packet(d->codec, pkt) >= 0) {
-            pkt->pts = d->packetIndex;
-            pkt->dts = d->packetIndex;
-            pkt->duration = 1; // una trama en la time_base del codec (1/fps)
-            ++d->packetIndex;
-            av_packet_rescale_ts(pkt, d->codec->time_base, d->stream->time_base);
-            pkt->stream_index = d->stream->index;
-            av_interleaved_write_frame(d->fmt, pkt);
-            av_packet_unref(pkt);
+        if (!d->pkt)
+            d->pkt = av_packet_alloc();
+        if (d->pkt) {
+            while (avcodec_receive_packet(d->codec, d->pkt) >= 0) {
+                d->pkt->pts = d->packetIndex;
+                d->pkt->dts = d->packetIndex;
+                d->pkt->duration = 1; // una trama en la time_base del codec (1/fps)
+                ++d->packetIndex;
+                av_packet_rescale_ts(d->pkt, d->codec->time_base, d->stream->time_base);
+                d->pkt->stream_index = d->stream->index;
+                av_interleaved_write_frame(d->fmt, d->pkt);
+                av_packet_unref(d->pkt);
+            }
         }
-        av_packet_free(&pkt);
     }
 
     for (AVFrame* f : d->pendingFrames)

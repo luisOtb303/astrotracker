@@ -166,9 +166,26 @@ bool RawDecoder::thumbnail(const std::string& path, cv::Mat& out, int maxDim)
     const libraw_thumbnail_t& t = raw.imgdata.thumbnail;
     cv::Mat thumb;
     if (t.tformat == LIBRAW_THUMBNAIL_JPEG && t.thumb && t.tlength > 0) {
+        // El JPEG embebido suele ser de tamaño completo (5-8 kpx de lado). Para
+        // una miniatura no hace falta decodificarlo entero: OpenCV puede pedir
+        // el escalado DCT (1/2, 1/4, 1/8) y se ahorra la mayor parte del
+        // trabajo, que es lo que hace lenta la apertura de una carpeta grande.
+        int flags = cv::IMREAD_COLOR;
+        if (maxDim > 0) {
+            const int longest = std::max(t.twidth, t.theight);
+            if (longest > 0) {
+                int reduce = 1;
+                while (reduce < 8 && longest / (reduce * 2) >= maxDim)
+                    reduce *= 2;
+                flags = (reduce == 8)   ? cv::IMREAD_REDUCED_COLOR_8
+                        : (reduce == 4) ? cv::IMREAD_REDUCED_COLOR_4
+                        : (reduce == 2) ? cv::IMREAD_REDUCED_COLOR_2
+                                        : cv::IMREAD_COLOR;
+            }
+        }
         const cv::Mat buf(1, static_cast<int>(t.tlength), CV_8U,
                           static_cast<void*>(t.thumb));
-        thumb = cv::imdecode(buf, cv::IMREAD_COLOR);
+        thumb = cv::imdecode(buf, flags);
     } else if (t.tformat == LIBRAW_THUMBNAIL_BITMAP && t.thumb && t.twidth > 0) {
         thumb = cv::Mat(t.theight, t.twidth, CV_8UC3, static_cast<void*>(t.thumb))
                     .clone();
