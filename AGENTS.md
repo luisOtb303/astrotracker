@@ -60,7 +60,7 @@ src/
   common/       Frame, Rect2f, Logging
 tests/          tests unitarios (CTest)
 research/       scripts Python de prototipo/benchmark (no runtime de la app)
-docs/           research.md, ARCHITECTURE.md, licencias
+docs/           research.md, ARCHITECTURE.md, licencias, releases/ (notas por versión)
 third_party/    dependencias fuente (vid.stab; libraw, vendido en-tree)
 resources/      iconos, estilos
 ```
@@ -87,13 +87,16 @@ resources/      iconos, estilos
   (0.2.1); **major** para hitos grandes (p. ej. detector automático renovado o
   integración de IA → candidato natural a 1.0.0).
 - **Proceso de release** (checklist): 1) bump `project(VERSION)`; 2) mover
-  `[Unreleased]` a una sección nueva del changelog con fecha; 3) commit;
-  4) ejecutar `scripts/make-release.ps1`: compila (Release), corre CTest,
+  `[Unreleased]` a una sección nueva del changelog con fecha; 3) escribir la
+  release note en `docs/releases/x.y.z.md` (título, tag, fecha, assets y
+  cuerpo; copia el `.md` a `build/release-x.y.z.md` automáticamente); 4) commit;
+  5) ejecutar `scripts/make-release.ps1`: compila (Release), corre CTest,
   empaqueta (`cpack -C Release`: ZIP portable + instalador NSIS) y crea el
-  tag anotado `vx.y.z` sobre HEAD (así el ejecutable lleva el rev correcto).
-  El script informa al final el comando `git push origin vx.y.z` para publicar
-  el tag. El instalador requiere NSIS (`winget install NSIS.NSIS`) solo para
-  generarlo.
+  tag anotado `vx.y.z` sobre HEAD (así el ejecutable lleva el rev correcto);
+  6) publicar la release en GitHub con `docs/releases/x.y.z.md` como cuerpo y
+  los assets de `build/`. El script informa al final el comando
+  `git push origin vx.y.z` para publicar el tag. El instalador requiere NSIS
+  (`winget install NSIS.NSIS`) solo para generarlo.
 
 ## No hacer
 
