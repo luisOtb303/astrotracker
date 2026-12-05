@@ -9,6 +9,9 @@ bin/
 *.log
 testdata/eclipse/
 testdata/hotpixel/
+third_party/pipp/
+third_party/rea/
+third_party/ghidra_12.2_PUBLIC/
 tests/test_lunar_eclipse_video/
 
 # Credenciales y secretos (profiláctico: no debe aparecer ninguno en el repo)
