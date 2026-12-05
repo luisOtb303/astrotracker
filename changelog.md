@@ -7,6 +7,8 @@ versionado es [SemVer](https://semver.org/lang/es/) (MAJOR.MINOR.PATCH).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-05
+
 ### Performance
 
 - **Exportación de fotos y apertura de carpetas mucho más rápidas**: el
